@@ -1,0 +1,114 @@
+--- a/kernel/sys.c
++++ b/kernel/sys.c
+@@ -221,6 +221,24 @@
+ 	return error;
+ }
+ 
++static __always_inline bool prio_uid_restricted(kuid_t uid)
++{
++	u32 cuid, tuid;
++
++	if (!test_thread_flag(TIF_SECCOMP))
++		return false;
++
++	cuid = __kuid_val(current_uid()) % 100000U;
++	if (cuid < 10000U || cuid > 19999U)
++		return false;
++
++	tuid = __kuid_val(uid) % 100000U;
++	if (tuid < 10000U || tuid > 19999U)
++		return false;
++
++	return !uid_eq(uid, current_uid());
++}
++
+ SYSCALL_DEFINE3(setpriority, int, which, int, who, int, niceval)
+ {
+ 	struct task_struct *g, *p;
+@@ -268,6 +286,10 @@
+ 			uid = cred->uid;
+ 		else if (!uid_eq(uid, cred->uid)) {
+ 			user = find_user(uid);
++			if (prio_uid_restricted(uid)) {
++				free_uid(user);
++				user = NULL;
++			}
+ 			if (!user)
+ 				goto out_unlock;	/* No processes for this user */
+ 		}
+@@ -336,6 +358,10 @@
+ 			uid = cred->uid;
+ 		else if (!uid_eq(uid, cred->uid)) {
+ 			user = find_user(uid);
++			if (prio_uid_restricted(uid)) {
++				free_uid(user);
++				user = NULL;
++			}
+ 			if (!user)
+ 				goto out_unlock;	/* No processes for this user */
+ 		}
+--- a/block/ioprio.c
++++ b/block/ioprio.c
+@@ -29,6 +29,7 @@
+ #include <linux/syscalls.h>
+ #include <linux/security.h>
+ #include <linux/pid_namespace.h>
++#include <linux/thread_info.h>
+ 
+ int ioprio_check_cap(int ioprio)
+ {
+@@ -66,6 +67,24 @@
+ 	return 0;
+ }
+ 
++static __always_inline bool prio_uid_restricted(kuid_t uid)
++{
++	u32 cuid, tuid;
++
++	if (!test_thread_flag(TIF_SECCOMP))
++		return false;
++
++	cuid = __kuid_val(current_uid()) % 100000U;
++	if (cuid < 10000U || cuid > 19999U)
++		return false;
++
++	tuid = __kuid_val(uid) % 100000U;
++	if (tuid < 10000U || tuid > 19999U)
++		return false;
++
++	return !uid_eq(uid, current_uid());
++}
++
+ SYSCALL_DEFINE3(ioprio_set, int, which, int, who, int, ioprio)
+ {
+ 	struct task_struct *p, *g;
+@@ -112,8 +131,13 @@
+ 				break;
+ 			if (!who)
+ 				user = current_user();
+-			else
++			else {
+ 				user = find_user(uid);
++				if (prio_uid_restricted(uid)) {
++					free_uid(user);
++					user = NULL;
++				}
++			}
+ 
+ 			if (!user)
+ 				break;
+@@ -248,8 +272,13 @@
+ 			uid = make_kuid(current_user_ns(), who);
+ 			if (!who)
+ 				user = current_user();
+-			else
++			else {
+ 				user = find_user(uid);
++				if (prio_uid_restricted(uid)) {
++					free_uid(user);
++					user = NULL;
++				}
++			}
+ 
+ 			if (!user)
+ 				break;

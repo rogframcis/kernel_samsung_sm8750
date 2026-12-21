@@ -1,0 +1,149 @@
+#!/usr/bin/env bash
+set -euo pipefail
+source "$(dirname -- "${BASH_SOURCE[0]}")/../scripts/build_entry.sh"
+kernel_entry_init "$@"
+
+KROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$KROOT"
+HERE="$KROOT/build"
+OUT="$OUT_DIR"
+JOBS="${JOBS:-$(nproc)}"
+TOOLCHAIN_DIR="${TOOLCHAIN_DIR:-$KROOT/../$BUILD_TOOLCHAIN_REPO/kernel_platform/prebuilts}"
+CLANG_BIN="$TOOLCHAIN_DIR/clang/host/linux-x86/$BUILD_CLANG/bin"
+ANYKERNEL_DIR="${ANYKERNEL_DIR:-$KROOT/../$BUILD_ANYKERNEL}"
+
+KMI_GEN=$(sed -n 's/^KMI_GENERATION=\([0-9]\+\)$/\1/p' "$KROOT/build.config.common")
+[[ $KMI_GEN =~ ^[0-9]+$ ]] || { echo "ERROR: Invalid KMI_GENERATION in build.config.common" >&2; exit 1; }
+ANDROID_BRANCH=$(sed -n 's/^BRANCH=\([^[:space:]]\+\)$/\1/p' "$KROOT/build.config.constants" "$KROOT/build.config.common" 2>/dev/null | head -n1)
+ANDROID_BASE="${ANDROID_BRANCH%%-*}"
+[[ $ANDROID_BASE =~ ^android[0-9]+$ ]] || { echo "ERROR: Invalid BRANCH ($ANDROID_BRANCH) in build.config.*" >&2; exit 1; }
+EXPECTED_CLANG="clang-$(sed -n 's/^CLANG_VERSION=\([^[:space:]]\+\)$/\1/p' "$KROOT/build.config.constants" | head -n1)"
+[[ "$BUILD_CLANG" == "$EXPECTED_CLANG" ]] || {
+  echo "ERROR: Toolchain mismatch: build_profile.sh has $BUILD_CLANG, build.config.constants expects $EXPECTED_CLANG" >&2
+  exit 1
+}
+
+[ -d "$CLANG_BIN" ] || { echo "ERROR: toolchain not found at $CLANG_BIN
+Set TOOLCHAIN_DIR to your Samsung $BUILD_CLANG prebuilts dir." >&2; exit 1; }
+
+echo "=== $BUILD_SOC build: MODE=$MODE  JOBS=$JOBS  CLANG=$BUILD_CLANG  KMI=${ANDROID_BASE}-${KMI_GEN} ==="
+echo "    $(grep -m1 '^VERSION' Makefile | tr -d ' ') $(grep -m1 '^PATCHLEVEL' Makefile | tr -d ' ') $(grep -m1 '^SUBLEVEL' Makefile | tr -d ' ')"
+
+export PATH="$TOOLCHAIN_DIR/build-tools/linux-x86/bin:$TOOLCHAIN_DIR/build-tools/path/linux-x86:$CLANG_BIN:$TOOLCHAIN_DIR/kernel-build-tools/linux-x86/bin:$PATH"
+sysroot="--sysroot=$TOOLCHAIN_DIR/gcc/linux-x86/host/x86_64-linux-glibc2.17-4.8/sysroot"
+export LD_LIBRARY_PATH="$TOOLCHAIN_DIR/kernel-build-tools/linux-x86/lib64"
+export HOSTCFLAGS="$sysroot -I$TOOLCHAIN_DIR/kernel-build-tools/linux-x86/include"
+export HOSTLDFLAGS="$sysroot -L $TOOLCHAIN_DIR/kernel-build-tools/linux-x86/lib64 -fuse-ld=lld --rtlib=compiler-rt"
+export KBUILD_BUILD_USER="${KBUILD_BUILD_USER:-kleaf}"
+export KBUILD_BUILD_HOST="${KBUILD_BUILD_HOST:-build-host}"
+export KBUILD_BUILD_TIMESTAMP="${KBUILD_BUILD_TIMESTAMP:-Fri May  8 09:24:15 UTC 2026}"
+if [[ ${USE_CCACHE:-1} == 1 ]] && command -v ccache >/dev/null 2>&1; then
+  export CCACHE_DIR="${CCACHE_DIR:-$KROOT/.ccache}"
+  export CCACHE_MAXSIZE="${CCACHE_MAXSIZE:-20G}"
+  mkdir -p "$CCACHE_DIR" "$OUT/.ccache_bin"
+  ln -sf "$(command -v ccache)" "$OUT/.ccache_bin/clang"
+  export PATH="$OUT/.ccache_bin:$PATH"
+  echo "    ccache: on (dir=$CCACHE_DIR max=$CCACHE_MAXSIZE)"
+fi
+MAKE_ARGS="CC=clang ARCH=arm64 LLVM=1 LLVM_IAS=1"
+
+MODE="$MODE" bash "$HERE/apply_features.sh"
+
+echo "=== configure ==="
+make -j"$JOBS" O="$OUT" $MAKE_ARGS "$BUILD_DEFCONFIG" >/dev/null
+rm -f localversion
+
+LOCALVERSION="${KERNEL_LOCALVERSION:--${ANDROID_BASE}-${KMI_GEN}-YGS-abogkiS938BXXS9CZE1-4k}"
+
+COMMON_DISABLE="-d REKERNEL_LEGACY_NETLINK -d REKERNEL_NETWORK -d BBG_BLOCK_BOOT -d BBG_BLOCK_RECOVERY \
+  -d UH -d RKP -d KDP -d SECURITY_DEFEX -d INTEGRITY -d FIVE \
+  -d LTO_CLANG_FULL -d LTO_CLANG_THIN"
+PLATFORM_ALIGN="-e LTO_NONE -e GKI_DYNAMIC_TASK_STRUCT_SIZE --set-val GKI_TASK_STRUCT_VENDOR_SIZE_MAX 512 \
+  -e ZRAM_WRITEBACK -e ZRAM_MULTI_COMP -e UDMABUF -e ANDROID_WRAPFD --set-val PAGE_BLOCK_ORDER 10 \
+  -e CONNECTOR -e PROC_EVENTS -e NETFILTER_XTABLES_COMPAT -e SECURITY_SAFESETID \
+  -e CIFS -e NETFS_SUPPORT -e DNS_RESOLVER -e SMSC_PHY -m USB_NET_SMSC75XX -m USB_NET_SMSC95XX"
+
+COMMON_ENABLE="-e REKERNEL -e BBG \
+  -e NTFS3_FS -e NTFS3_LZX_XPRESS \
+  -e NET_SCH_FQ -e TCP_CONG_ADVANCED -e TCP_CONG_BBR -e DEFAULT_BBR -e IP6_NF_NAT \
+  -e NETFILTER_XT_MATCH_ADDRTYPE -e NETFILTER_XT_MATCH_RECENT -e NETFILTER_XT_TARGET_HL -e NETFILTER_XT_SET \
+  -e TMPFS -e TMPFS_POSIX_ACL -e TMPFS_XATTR -e TMPFS_INODE64 \
+  -e IP_SET -e IP_SET_BITMAP_IP -e IP_SET_BITMAP_IPMAC -e IP_SET_BITMAP_PORT \
+  -e IP_SET_HASH_IP -e IP_SET_HASH_IPMARK -e IP_SET_HASH_IPPORT -e IP_SET_HASH_IPPORTIP \
+  -e IP_SET_HASH_IPPORTNET -e IP_SET_HASH_IPMAC -e IP_SET_HASH_MAC -e IP_SET_HASH_NET \
+  -e IP_SET_HASH_NETNET -e IP_SET_HASH_NETPORT -e IP_SET_HASH_NETPORTNET \
+  -e IP_SET_HASH_NETIFACE -e IP_SET_LIST_SET"
+
+./scripts/config --file "$OUT/.config" \
+  -e MODULES -e KPROBES -e KRETPROBES -e KALLSYMS -e KALLSYMS_ALL -e EXT4_FS \
+  -d KSU -d KSU_SUSFS -d ZEROMOUNT -d KPM \
+  -d MODULE_SIG_FORCE -d MODULE_SIG_PROTECT -d TRIM_UNUSED_KSYMS
+
+# shellcheck disable=SC2086
+./scripts/config --file "$OUT/.config" $COMMON_DISABLE $PLATFORM_ALIGN $COMMON_ENABLE \
+  -d LOCALVERSION_AUTO --set-str LOCALVERSION "$LOCALVERSION"
+
+if grep -q '^CONFIG_LSM="' "$OUT/.config" && ! grep -q baseband_guard "$OUT/.config"; then
+  sed -i 's/^\(CONFIG_LSM="[^"]*\)"$/\1,baseband_guard"/' "$OUT/.config"
+fi
+make -j"$JOBS" O="$OUT" $MAKE_ARGS olddefconfig >/dev/null
+python3 "$KROOT/scripts/check_lkm.py" config "$OUT/.config"
+
+for req in NETFILTER_XT_SET REKERNEL BBG; do
+  grep -q "^CONFIG_${req}=y$" "$OUT/.config" || { echo "ERROR: Required CONFIG_${req}=y missing" >&2; exit 1; }
+done
+if grep -q '^CONFIG_REKERNEL_LEGACY_NETLINK=y$' "$OUT/.config"; then
+  echo "ERROR: ReKernel must use Generic Netlink (REKERNEL_LEGACY_NETLINK must be off)" >&2
+  exit 1
+fi
+grep -q '^CONFIG_LSM=.*baseband_guard' "$OUT/.config" || { echo "ERROR: baseband_guard missing from CONFIG_LSM" >&2; exit 1; }
+
+echo "=== config summary ==="
+for c in MODULES KPROBES KALLSYMS REKERNEL BBG NTFS3_FS TCP_CONG_BBR IP6_NF_NAT IP_SET NETFILTER_XT_SET KNOX_NCM; do
+  printf '    %-22s %s\n' "$c" "$(grep -q "^CONFIG_$c=y" "$OUT/.config" && echo y || echo n)"
+done
+printf '    %-22s %s\n' "baseband_guard (LSM)" "$(grep -q '^CONFIG_LSM=.*baseband_guard' "$OUT/.config" && echo y || echo n)"
+
+echo "=== build Image ==="
+if ! make -j"$JOBS" O="$OUT" $MAKE_ARGS Image; then
+  make -j"$JOBS" O="$OUT" $MAKE_ARGS Image
+fi
+IMG="$OUT/arch/arm64/boot/Image"
+[[ -s "$IMG" ]] || { echo "ERROR: Built Image missing: $IMG" >&2; exit 1; }
+python3 -c 'import sys; d=open(sys.argv[1],"rb").read(64); sys.exit(0 if len(d)>=60 and d[56:60]==b"ARM\x64" else 1)' "$IMG" \
+  || { echo "ERROR: Invalid arm64 Image magic in $IMG" >&2; exit 1; }
+REL="$(cat "$OUT/include/config/kernel.release")"
+echo "    Image: $(stat -c%s "$IMG") bytes   release: $REL"
+
+if [ "${PACK:-0}" = "1" ]; then
+  [ -d "$ANYKERNEL_DIR" ] || { echo "ERROR: ANYKERNEL_DIR not found: $ANYKERNEL_DIR" >&2; exit 1; }
+  ZIP="$OUT/SM8750_LKM_${REL%%-*}_$(date +%m%d).zip"
+  WORK="$(mktemp -d "$OUT/anykernel.XXXXXX")"
+  trap 'rm -rf -- "$WORK"' EXIT
+  cp -a "$ANYKERNEL_DIR/." "$WORK/"
+  rm -f "$WORK"/*.zip "$WORK/zImage" "$WORK/Image"
+  cp -f "$IMG" "$WORK/zImage"
+  ak="$WORK/anykernel.sh"
+  [[ $(grep -c '^do\.devicecheck=' "$ak") == 1 ]] || { echo "ERROR: Invalid AnyKernel devicecheck property" >&2; exit 1; }
+  sed -i -e '/^device\.name[0-9]\+=/d' \
+    -e 's/^do\.devicecheck=.*/do.devicecheck=1\ndevice.name1=pa1q\ndevice.name2=pa2q\ndevice.name3=pa3q\ndevice.name4=psq/' \
+    -e "s/^kernel\.string=.*/kernel.string=SM8750 ${REL}/" "$ak"
+  rm -f "$ZIP"
+  ( cd "$WORK" && zip -r9 "$ZIP" . -x '*.git*' '*.zip' >/dev/null )
+  kernel_publish_artifact "$ZIP"
+  echo "=== packed: $ZIP ($(du -h "$ZIP" | cut -f1)) ==="
+fi
+
+if [ "${BOOT_IMG:-0}" = "1" ]; then
+  BOOT_OS_VERSION="${BOOT_OS_VERSION:-${ANDROID_BASE#android}.0.0}"
+  BOOT_OS_PATCH_LEVEL="${BOOT_OS_PATCH_LEVEL:-$(date +%Y-%m)}"
+  BOOT_OUT="$OUT/SM8750_LKM_${REL%%-*}_$(date +%m%d)_boot.img"
+  python3 "$KROOT/scripts/mk_boot_img.py" \
+    --kernel "$IMG" \
+    --output "$BOOT_OUT" \
+    --os-version "$BOOT_OS_VERSION" \
+    --os-patch-level "$BOOT_OS_PATCH_LEVEL"
+  kernel_publish_artifact "$BOOT_OUT"
+  echo "=== boot.img: $BOOT_OUT ($(du -h "$BOOT_OUT" | cut -f1)) ==="
+fi
+echo "=== DONE ($MODE): $REL ==="
